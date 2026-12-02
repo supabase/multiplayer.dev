@@ -27,16 +27,15 @@ const EVENT_MESSAGE_TYPE = 'message'
 const EVENT_EMOJI_TYPE = 'emoji'
 const REACTION_TTL_MS = 2500
 
+const twelveHours = 12 * 60 * 60
+const REPLAY_LIMIT = 25
+
 export function useRealtimeChat({ roomName, username }: UseRealtimeChatProps) {
   const supabase = createClient()
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [reactions, setReactions] = useState<Reaction[]>([])
   const [channel, setChannel] = useState<ReturnType<typeof supabase.channel> | null>(null)
-
-  const twelveHours = 12 * 60 * 60 * 1000
-  const twelveHoursAgo = Date.now() - twelveHours
-
- const [isConnected, setIsConnected] = useState(false)
+  const [isConnected, setIsConnected] = useState(false)
 
   const reactionTimeouts = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
 
@@ -50,14 +49,21 @@ export function useRealtimeChat({ roomName, username }: UseRealtimeChatProps) {
   }, [])
 
   useEffect(() => {
-    const config = { private: true, broadcast: { replay: { since: twelveHoursAgo, limit: 10 } } }
+    const config = {
+      private: true,
+      broadcast: { replay: { since: Date.now() - twelveHours * 1000, limit: REPLAY_LIMIT } },
+    }
     const newChannel = supabase.channel(roomName, { config })
 
     newChannel
       .on('broadcast', { event: EVENT_MESSAGE_TYPE }, (payload) => {
-        const chatMessage = payload.payload as ChatMessage
-        chatMessage.replayed = payload?.meta?.replayed ?? false
-        setMessages((current) => [...current, chatMessage])
+        const chatMessage: ChatMessage = {
+          ...(payload.payload as Omit<ChatMessage, 'replayed'>),
+          replayed: payload.meta?.replayed ?? false,
+        }
+        setMessages((current) =>
+          current.some((m) => m.id === chatMessage.id) ? current : [...current, chatMessage]
+        )
       })
       .on('broadcast', { event: EVENT_EMOJI_TYPE }, (payload) => {
         const buf = payload.payload as ArrayBuffer
@@ -88,25 +94,22 @@ export function useRealtimeChat({ roomName, username }: UseRealtimeChatProps) {
     async (content: string) => {
       if (!channel || !isConnected) return
 
-      const message: ChatMessage = {
+      const payload = {
         id: crypto.randomUUID(),
         content,
         username,
         createdAt: new Date().toISOString(),
-        replayed: false
       }
 
       // Update local state immediately for the sender
-      setMessages((current) => [...current, message])
+      setMessages((current) => [...current, { ...payload, replayed: false }])
 
-      await supabase.from('new_messages').insert([
-        {
-          id: message.id,
-          content,
-          username,
-          room: roomName
-        },
-      ])
+      await channel.send({
+        type: 'broadcast',
+        event: EVENT_MESSAGE_TYPE,
+        payload,
+        persist: { ttl: twelveHours },
+      })
     },
     [channel, isConnected, username]
   )
